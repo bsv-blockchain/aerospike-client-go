@@ -15,9 +15,11 @@
 package aerospike
 
 import (
+	"io"
 	"time"
 
 	dynconfig "github.com/bsv-blockchain/aerospike-client-go/v8/config"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 )
 
 func DefaultTimeout() time.Duration {
@@ -129,6 +131,14 @@ func (node *Node) GetErrorCount() int {
 	return node.errorCount.Get()
 }
 
+func (node *Node) GetMaxErrorCount() int {
+	return node.maxErrorCount.Get()
+}
+
+func (node *Node) ResetErrorRate() {
+	node.resetErrorRate(node.cluster.clientPolicy.Load().MaxErrorRate)
+}
+
 func NewDynConfigForTest(config *dynconfig.Config) *DynConfig {
 	return &DynConfig{
 		config: config,
@@ -141,4 +151,135 @@ func (host *Host) Equals(other *Host) bool {
 
 func NewExpression(e any) *Expression {
 	return newExpression(e)
+}
+
+// ExecuteSingleBatchOperate calls batchCommandOperate.executeSingle with
+// the given records and offsets, bypassing the normal Execute condition.
+func ExecuteSingleBatchOperate(client *Client, policy *BatchPolicy, records []BatchRecordIfc, offsets []int) Error {
+	batch := &batchNode{offsets: offsets}
+	cmd := newBatchCommandOperate(client, batch, policy, records)
+	return cmd.executeSingle(client)
+}
+
+// ExecuteSingleBatchIndexGet calls batchIndexCommandGet.executeSingle with
+// the given records and offsets, bypassing the normal Execute condition.
+func ExecuteSingleBatchIndexGet(client *Client, policy *BatchPolicy, records []*BatchRead, offsets []int) Error {
+	batch := &batchNode{offsets: offsets}
+	cmd := newBatchIndexCommandGet(client, batch, policy, records, false)
+	return cmd.executeSingle(client)
+}
+
+// ExecuteSingleBatchDelete calls batchCommandDelete.executeSingle with
+// the given keys, records, and offsets, bypassing the normal Execute condition.
+func ExecuteSingleBatchDelete(client *Client, policy *BatchPolicy, deletePolicy *BatchDeletePolicy, keys []*Key, records []*BatchRecord, offsets []int) Error {
+	batch := &batchNode{offsets: offsets}
+	cmd := newBatchCommandDelete(client, batch, policy, deletePolicy, keys, records, nil)
+	return cmd.executeSingle(client)
+}
+
+// ExecuteSingleBatchUDF calls batchCommandUDF.executeSingle with
+// the given keys, records, and offsets, bypassing the normal Execute condition.
+func ExecuteSingleBatchUDF(client *Client, policy *BatchPolicy, udfPolicy *BatchUDFPolicy, keys []*Key, packageName, functionName string, args []Value, records []*BatchRecord, offsets []int) Error {
+	batch := &batchNode{offsets: offsets}
+	cmd := newBatchCommandUDF(client, batch, policy, udfPolicy, keys, packageName, functionName, args, records, nil)
+	return cmd.executeSingle(client)
+}
+
+// RollRecords returns the batch records of the last Roll, so tests can assert
+// the roll commands ran rather than inferring it from the commit status.
+func (txr *TxnRoll) RollRecords() []*BatchRecord {
+	return txr.rollRecords
+}
+
+// AlreadyCommitted reports whether the last mark-roll-forward was answered
+// with MRT_COMMITTED.
+func (txr *TxnRoll) AlreadyCommitted() bool {
+	return txr.alreadyCommitted
+}
+
+// QueryReplyWire builds a header-only query reply carrying resultCode and the
+// INFO3_LAST and INFO3_PARTITION_DONE flags. The server overloads generation
+// as the partition id on PARTITION_DONE replies.
+func QueryReplyWire(resultCode types.ResultCode, last, partitionDone bool, partitionID uint32) []byte {
+	info3 := byte(0)
+	if last {
+		info3 |= byte(_INFO3_LAST)
+	}
+	if partitionDone {
+		info3 |= byte(_INFO3_PARTITION_DONE)
+	}
+	return []byte{
+		0x02, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x16, // proto: version 2, type 3, size 22
+		0x16,              // header length
+		0x00, 0x00, info3, // info1..info3
+		0x00, // unused
+		byte(resultCode),
+		byte(partitionID >> 24), byte(partitionID >> 16), byte(partitionID >> 8), byte(partitionID), // generation
+		0x00, 0x00, 0x00, 0x00, // record ttl
+		0x00, 0x00, 0x00, 0x00, // transaction ttl
+		0x00, 0x00, // field count
+		0x00, 0x00, // op count
+	}
+}
+
+// ReplyOutcome is what a query or scan partition command did with replayed server replies.
+type ReplyOutcome struct {
+	Err              Error
+	Records          int
+	PartsUnavailable int
+	PartitionRetry   bool
+}
+
+// ReplayQueryReplies feeds replies, in order, to a query partition command's
+// parseResult over an in-memory connection and reports what it did with them.
+// PartitionRetry is read for partitionID.
+func ReplayQueryReplies(partitionID int, replies ...[]byte) ReplyOutcome {
+	policy := NewQueryPolicy()
+	_, tracker, nodeParts, recordset := replayFixtures(&policy.MultiPolicy)
+	cmd := newQueryPartitionCommand(policy, tracker, nodeParts, NewStatement("test", "set"), recordset)
+	return replayReplies(cmd, &cmd.baseMultiCommand, tracker, nodeParts, recordset, partitionID, replies)
+}
+
+// ReplayScanReplies is ReplayQueryReplies for a scan partition command.
+func ReplayScanReplies(partitionID int, replies ...[]byte) ReplyOutcome {
+	policy := NewScanPolicy()
+	_, tracker, nodeParts, recordset := replayFixtures(&policy.MultiPolicy)
+	cmd := newScanPartitionCommand(policy, tracker, nodeParts, "test", "set", nil, recordset)
+	return replayReplies(cmd, &cmd.baseMultiCommand, tracker, nodeParts, recordset, partitionID, replies)
+}
+
+func replayFixtures(policy *MultiPolicy) (*Node, *partitionTracker, *nodePartitions, *Recordset) {
+	node := &Node{cluster: &Cluster{}}
+	node.active.Set(true)
+	tracker := newPartitionTrackerForNodes(policy, []*Node{node})
+	return node, tracker, newNodePartitions(node, 16), newRecordset(policy.RecordQueueSize, 1)
+}
+
+func replayReplies(cmd command, base *baseMultiCommand, tracker *partitionTracker, nodeParts *nodePartitions, recordset *Recordset, partitionID int, replies [][]byte) ReplyOutcome {
+	var wire []byte
+	for _, reply := range replies {
+		wire = append(wire, reply...)
+	}
+
+	buf := buffPool.Get(DefaultBufferSize)
+	defer buffPool.Put(buf)
+
+	conn := &Connection{
+		conn:           &bytesConn{buf: wire},
+		limitReader:    &io.LimitedReader{R: nil, N: 0},
+		dataBuffer:     buf,
+		origDataBuffer: buf,
+	}
+	conn.limitReader.R = conn.conn
+	base.conn = conn
+	base.dataBuffer = buf
+
+	err := base.parseResult(cmd, conn)
+
+	return ReplyOutcome{
+		Err:              err,
+		Records:          len(recordset.records),
+		PartsUnavailable: nodeParts.partsUnavailable,
+		PartitionRetry:   tracker.partitions[partitionID].Retry,
+	}
 }

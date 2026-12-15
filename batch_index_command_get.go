@@ -68,7 +68,8 @@ func (cmd *batchIndexCommandGet) Execute() Error {
 }
 
 func (cmd *batchIndexCommandGet) executeSingle(client *Client) Error {
-	for _, br := range cmd.records {
+	for _, offset := range cmd.batch.offsets {
+		br := cmd.records[offset]
 		var ops []*Operation
 		if br.headerOnly() {
 			ops = []*Operation{GetHeaderOp()}
@@ -81,7 +82,17 @@ func (cmd *batchIndexCommandGet) executeSingle(client *Client) Error {
 		} else {
 			ops = []*Operation{GetOp()}
 		}
-		res, err := client.Operate(cmd.policy.toWritePolicy(), br.Key, ops...)
+		writePolicy := cmd.policy.toWritePolicy()
+		if br.Policy != nil {
+			rowPolicy := client.getUsableBatchReadPolicy(br.Policy)
+			if rowPolicy.FilterExpression != nil {
+				writePolicy.FilterExpression = rowPolicy.FilterExpression
+			}
+			writePolicy.ReadModeAP = rowPolicy.ReadModeAP
+			writePolicy.ReadModeSC = rowPolicy.ReadModeSC
+			writePolicy.ReadTouchTTLPercent = rowPolicy.ReadTouchTTLPercent
+		}
+		res, err := client.Operate(writePolicy, br.Key, ops...)
 		br.setRecord(res)
 		if err != nil {
 			br.setRawError(err)
@@ -96,7 +107,10 @@ func (cmd *batchIndexCommandGet) executeSingle(client *Client) Error {
 				continue
 			}
 
-			return err
+			if shouldAbortBatchCommand(err) {
+				return err
+			}
+			continue
 		}
 	}
 	return nil
@@ -251,6 +265,12 @@ func (cmd *batchIndexCommandGet) parseRecord(key *Key, opCount int, generation, 
 	}
 
 	return newRecord(cmd.node, key, bins, generation, expiration), nil
+}
+
+// inDoubt does nothing: this command only reads, and reads are never in-doubt.
+// The override is required because the promoted batchCommandOperate.inDoubt
+// would index the embedded (nil) records slice with this command's offsets.
+func (cmd *batchIndexCommandGet) inDoubt() {
 }
 
 func (cmd *batchIndexCommandGet) generateBatchNodes(cluster *Cluster) ([]*batchNode, Error) {
